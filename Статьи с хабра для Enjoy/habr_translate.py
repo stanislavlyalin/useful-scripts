@@ -323,7 +323,7 @@ def main():
     filename = safe_filename(translated_title)
     output_path = output_dir / filename
 
-    final_text = f"{translated_title}\n\n{translated_body}\n"
+    final_text = f"{translated_title}\n\nOriginal article: {url}\n\n{translated_body}\n"
     output_path.write_text(final_text, encoding="utf-8")
 
     print(f"Saved: {output_path}")
