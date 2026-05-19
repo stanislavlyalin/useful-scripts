@@ -170,6 +170,7 @@ def extract_habr_article(html: str) -> tuple[str, str]:
 
 
 def clean_comment_html(message_html: str) -> str:
+    message_html = re.sub(r"(?m)^\s*>.*(?:\n|$)", "", message_html)
     soup = BeautifulSoup(message_html, "lxml")
 
     for tag in soup.select("blockquote, q, cite, pre, script, style, noscript"):
@@ -205,23 +206,45 @@ def get_article_id_from_state(state: dict) -> str | None:
     return None
 
 
-def extract_habr_comments_from_state(html: str, max_comments: int) -> list[str]:
+def extract_article_id_from_url(url: str) -> str | None:
+    parsed = urlparse(url)
+    match = re.search(r"/articles/(\d+)/?", parsed.path)
+    if match:
+        return match.group(1)
+    return None
+
+
+def extract_article_id_from_html(html: str) -> str | None:
     state = extract_pinia_state(html)
-    if state is None:
-        return []
+    if state is not None:
+        article_id = get_article_id_from_state(state)
+        if article_id is not None:
+            return article_id
 
-    article_id = get_article_id_from_state(state)
-    if article_id is None:
-        return []
+    soup = BeautifulSoup(html, "lxml")
+    canonical = soup.find("link", rel="canonical")
+    if canonical is not None:
+        href = canonical.get("href")
+        if href:
+            article_id = extract_article_id_from_url(href)
+            if article_id is not None:
+                return article_id
 
-    article_comments = (
-        state.get("comments", {})
-        .get("articleComments", {})
-        .get(article_id, {})
-    )
-    refs = article_comments.get("refs", {})
-    root = article_comments.get("root", [])
+    for attr in ("data-article-id", "data-post-id", "data-id"):
+        tag = soup.find(attrs={attr: True})
+        if tag is not None:
+            value = tag.get(attr)
+            if value and str(value).isdigit():
+                return str(value)
 
+    match = re.search(r"/articles/(\d+)/?", html)
+    if match:
+        return match.group(1)
+
+    return None
+
+
+def collect_comments_from_refs(refs: dict, max_comments: int, root: list | None = None) -> list[str]:
     if not isinstance(refs, dict):
         return []
 
@@ -257,6 +280,28 @@ def extract_habr_comments_from_state(html: str, max_comments: int) -> list[str]:
         comments.append(text)
 
     return comments
+
+
+def extract_habr_comments_from_state(html: str, max_comments: int) -> list[str]:
+    state = extract_pinia_state(html)
+    if state is None:
+        return []
+
+    article_id = get_article_id_from_state(state)
+    if article_id is None:
+        return []
+
+    article_comments = (
+        state.get("comments", {})
+        .get("articleComments", {})
+        .get(article_id, {})
+    )
+
+    return collect_comments_from_refs(
+        article_comments.get("refs", {}),
+        max_comments,
+        article_comments.get("root", []),
+    )
 
 
 def extract_habr_comments_from_dom(html: str, max_comments: int) -> list[str]:
@@ -300,6 +345,19 @@ def extract_habr_comments(html: str, max_comments: int = 500) -> list[str]:
         return comments
 
     return extract_habr_comments_from_dom(html, max_comments)
+
+
+def fetch_habr_comments(article_id: str, max_comments: int = 500) -> list[str]:
+    url = f"https://habr.com/kek/v2/articles/{article_id}/comments/?fl=ru&hl=ru"
+    response = requests.get(url, headers={**HEADERS, "Accept": "application/json"}, timeout=30)
+    response.raise_for_status()
+    data = response.json()
+
+    refs = data.get("comments", {})
+    if not isinstance(refs, dict):
+        return []
+
+    return collect_comments_from_refs(refs, max_comments)
 
 
 def split_text_by_paragraphs(text: str, max_chars: int = 3500) -> list[str]:
@@ -504,6 +562,16 @@ def main():
     print("Extracting and cleaning text...", file=sys.stderr)
     original_title, original_body = extract_habr_article(html)
     comments = extract_habr_comments(html)
+    if not comments:
+        article_id = extract_article_id_from_url(url) or extract_article_id_from_html(html)
+        if article_id is not None:
+            print(f"No comments found in article HTML. Fetching comments via Habr API for article {article_id}...", file=sys.stderr)
+            try:
+                comments = fetch_habr_comments(article_id)
+            except (requests.RequestException, ValueError) as e:
+                print(f"Could not fetch comments via Habr API: {e}", file=sys.stderr)
+        else:
+            print("Could not determine article ID for comments API fallback.", file=sys.stderr)
 
     client = make_client()
 
@@ -521,7 +589,7 @@ def main():
         else:
             print("Comments summary is empty. Article will be translated without comments.", file=sys.stderr)
     else:
-        print("No comments found in article HTML.", file=sys.stderr)
+        print("No comments found in article HTML or Habr API.", file=sys.stderr)
 
     print("Translating article body...", file=sys.stderr)
     translated_body = translate_article(client, combined_body)
