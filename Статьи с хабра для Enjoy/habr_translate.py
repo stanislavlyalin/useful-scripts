@@ -4,6 +4,7 @@ import re
 import sys
 import argparse
 import math
+import json
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -168,28 +169,84 @@ def extract_habr_article(html: str) -> tuple[str, str]:
     return title, body
 
 
-def extract_habr_comments(html: str, max_comments: int = 200) -> list[str]:
-    soup = BeautifulSoup(html, "lxml")
+def clean_comment_html(message_html: str) -> str:
+    soup = BeautifulSoup(message_html, "lxml")
 
-    # Habr comments markup has changed a few times. Try a few selectors.
-    candidates = soup.select("div.tm-comment__body-content")
-    if not candidates:
-        candidates = soup.select("div.comment__message, div.comments__message")
-    if not candidates:
-        # Fallback: any blocks under a known comments root.
-        root = soup.select_one("div.tm-comments, section.tm-comments") or soup.select_one("#comments")
-        if root is not None:
-            candidates = root.select("div.tm-comment__body-content, div.comment__message, div.comments__message")
+    for tag in soup.select("blockquote, q, cite, pre, script, style, noscript"):
+        tag.decompose()
+
+    return clean_text(soup.get_text(" ", strip=True))
+
+
+def extract_pinia_state(html: str) -> dict | None:
+    marker = "window.__PINIA_STATE__="
+    start = html.find(marker)
+    if start < 0:
+        return None
+
+    payload = html[start + len(marker):]
+    try:
+        state, _ = json.JSONDecoder().raw_decode(payload)
+    except json.JSONDecodeError:
+        return None
+
+    return state if isinstance(state, dict) else None
+
+
+def get_article_id_from_state(state: dict) -> str | None:
+    post_id = state.get("pageArticleComments", {}).get("postId")
+    if post_id is not None:
+        return str(post_id)
+
+    articles = state.get("articlesList", {}).get("articlesList", {})
+    if isinstance(articles, dict) and articles:
+        return str(next(iter(articles.keys())))
+
+    return None
+
+
+def extract_habr_comments_from_state(html: str, max_comments: int) -> list[str]:
+    state = extract_pinia_state(html)
+    if state is None:
+        return []
+
+    article_id = get_article_id_from_state(state)
+    if article_id is None:
+        return []
+
+    article_comments = (
+        state.get("comments", {})
+        .get("articleComments", {})
+        .get(article_id, {})
+    )
+    refs = article_comments.get("refs", {})
+    root = article_comments.get("root", [])
+
+    if not isinstance(refs, dict):
+        return []
+
+    ordered_ids: list[str] = []
+    if isinstance(root, list):
+        ordered_ids.extend(str(comment_id) for comment_id in root)
+
+    ordered_ids.extend(comment_id for comment_id in refs.keys() if comment_id not in ordered_ids)
 
     comments: list[str] = []
     seen = set()
 
-    for block in candidates[:max_comments]:
-        # Drop quoted blocks inside comments to reduce noise.
-        for tag in block.select("blockquote, q, cite"):
-            tag.decompose()
+    for comment_id in ordered_ids:
+        if len(comments) >= max_comments:
+            break
 
-        text = clean_text(block.get_text(" ", strip=True))
+        comment = refs.get(str(comment_id))
+        if not isinstance(comment, dict) or comment.get("status") != "published":
+            continue
+
+        message = comment.get("message")
+        if not isinstance(message, str):
+            continue
+
+        text = clean_comment_html(message)
         if not text or len(text) < 20:
             continue
 
@@ -200,6 +257,49 @@ def extract_habr_comments(html: str, max_comments: int = 200) -> list[str]:
         comments.append(text)
 
     return comments
+
+
+def extract_habr_comments_from_dom(html: str, max_comments: int) -> list[str]:
+    soup = BeautifulSoup(html, "lxml")
+
+    comment_articles = soup.select("article.tm-comment-thread__comment")
+    if comment_articles:
+        candidates = []
+        for article in comment_articles:
+            body = article.select_one("div[data-comment-body] div.tm-comment div.tm-comment__body-content")
+            if body is not None:
+                candidates.append(body)
+    else:
+        candidates = soup.select("div.tm-comment__body-content")
+        if not candidates:
+            candidates = soup.select("div.comment__message, div.comments__message")
+
+    comments: list[str] = []
+    seen = set()
+
+    for block in candidates:
+        if len(comments) >= max_comments:
+            break
+
+        text = clean_comment_html(str(block))
+        if not text or len(text) < 20:
+            continue
+
+        key = normalize_for_dedup(text)
+        if key in seen:
+            continue
+        seen.add(key)
+        comments.append(text)
+
+    return comments
+
+
+def extract_habr_comments(html: str, max_comments: int = 500) -> list[str]:
+    comments = extract_habr_comments_from_state(html, max_comments)
+    if comments:
+        return comments
+
+    return extract_habr_comments_from_dom(html, max_comments)
 
 
 def split_text_by_paragraphs(text: str, max_chars: int = 3500) -> list[str]:
@@ -417,6 +517,11 @@ def main():
         comments_summary = summarize_comments(client, comments)
         if comments_summary:
             combined_body = clean_text(f"{original_body}\n\nКомментарии\n\n{comments_summary}")
+            print("Comments summary added to article body.", file=sys.stderr)
+        else:
+            print("Comments summary is empty. Article will be translated without comments.", file=sys.stderr)
+    else:
+        print("No comments found in article HTML.", file=sys.stderr)
 
     print("Translating article body...", file=sys.stderr)
     translated_body = translate_article(client, combined_body)
