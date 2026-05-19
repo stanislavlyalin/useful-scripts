@@ -14,6 +14,9 @@ from openai import OpenAI
 
 DASHSCOPE_BASE_URL = "https://dashscope-intl.aliyuncs.com/compatible-mode/v1"
 MODEL = "qwen-mt-lite"
+# A general chat model is better suited for summarization than a translation-only model.
+# Can be overridden via env var SUMMARY_MODEL.
+SUMMARY_MODEL = os.getenv("SUMMARY_MODEL", "qwen-plus")
 
 HEADERS = {
     "User-Agent": (
@@ -165,6 +168,40 @@ def extract_habr_article(html: str) -> tuple[str, str]:
     return title, body
 
 
+def extract_habr_comments(html: str, max_comments: int = 200) -> list[str]:
+    soup = BeautifulSoup(html, "lxml")
+
+    # Habr comments markup has changed a few times. Try a few selectors.
+    candidates = soup.select("div.tm-comment__body-content")
+    if not candidates:
+        candidates = soup.select("div.comment__message, div.comments__message")
+    if not candidates:
+        # Fallback: any blocks under a known comments root.
+        root = soup.select_one("div.tm-comments, section.tm-comments") or soup.select_one("#comments")
+        if root is not None:
+            candidates = root.select("div.tm-comment__body-content, div.comment__message, div.comments__message")
+
+    comments: list[str] = []
+    seen = set()
+
+    for block in candidates[:max_comments]:
+        # Drop quoted blocks inside comments to reduce noise.
+        for tag in block.select("blockquote, q, cite"):
+            tag.decompose()
+
+        text = clean_text(block.get_text(" ", strip=True))
+        if not text or len(text) < 20:
+            continue
+
+        key = normalize_for_dedup(text)
+        if key in seen:
+            continue
+        seen.add(key)
+        comments.append(text)
+
+    return comments
+
+
 def split_text_by_paragraphs(text: str, max_chars: int = 3500) -> list[str]:
     paragraphs = [p.strip() for p in text.split("\n\n") if p.strip()]
     chunks = []
@@ -229,6 +266,56 @@ def translate_text(client: OpenAI, text: str) -> str:
     )
 
     return completion.choices[0].message.content.strip()
+
+
+def summarize_comments(client: OpenAI, comments: list[str]) -> str:
+    if not comments:
+        return ""
+
+    # Keep the payload bounded; very long threads are noisy and expensive.
+    joined = "\n\n".join(comments)
+
+    # First stage: if too long, summarize chunks into short digests.
+    if len(joined) > 12000:
+        digests: list[str] = []
+        chunks = split_text_by_paragraphs(joined, max_chars=6000)
+        for i, chunk in enumerate(chunks, start=1):
+            print(f"Summarizing comments chunk {i}/{len(chunks)}...", file=sys.stderr)
+            resp = client.chat.completions.create(
+                model=SUMMARY_MODEL,
+                messages=[
+                    {
+                        "role": "user",
+                        "content": (
+                            "Ниже приведены комментарии к статье. Суммируй смысл этих комментариев в 4-6 предложениях "
+                            "без цитирования пользователей, без списков и без Markdown. Сфокусируйся на ключевых тезисах, "
+                            "возражениях и повторяющихся темах.\n\n"
+                            f"{chunk}"
+                        ),
+                    }
+                ],
+            )
+            digests.append(resp.choices[0].message.content.strip())
+
+        joined = clean_text("\n\n".join(digests))
+
+    # Second stage: final summary 15-20 sentences.
+    resp = client.chat.completions.create(
+        model=SUMMARY_MODEL,
+        messages=[
+            {
+                "role": "user",
+                "content": (
+                    "Ниже приведены комментарии к статье. Суммируй смысл комментариев примерно в 15-20 предложений. "
+                    "Без Markdown, без списков, без цитирования ников. "
+                    "Передай общий консенсус, спорные места, сильные аргументы обеих сторон и практические выводы, "
+                    "если они встречаются.\n\n"
+                    f"{joined}"
+                ),
+            }
+        ],
+    )
+    return clean_text(resp.choices[0].message.content.strip())
 
 
 def translate_article(client: OpenAI, text: str) -> str:
@@ -316,6 +403,7 @@ def main():
 
     print("Extracting and cleaning text...", file=sys.stderr)
     original_title, original_body = extract_habr_article(html)
+    comments = extract_habr_comments(html)
 
     client = make_client()
 
@@ -323,8 +411,15 @@ def main():
     translated_title = translate_text(client, original_title)
     translated_title = clean_text(translated_title)
 
+    combined_body = original_body
+    if comments:
+        print(f"Found {len(comments)} comments. Summarizing...", file=sys.stderr)
+        comments_summary = summarize_comments(client, comments)
+        if comments_summary:
+            combined_body = clean_text(f"{original_body}\n\nКомментарии\n\n{comments_summary}")
+
     print("Translating article body...", file=sys.stderr)
-    translated_body = translate_article(client, original_body)
+    translated_body = translate_article(client, combined_body)
     translated_body = deduplicate_paragraphs(translated_body)
 
     output_dir = Path(args.output_dir)
