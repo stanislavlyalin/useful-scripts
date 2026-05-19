@@ -3,6 +3,7 @@ import os
 import re
 import sys
 import argparse
+import math
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -279,6 +280,15 @@ def safe_filename(name: str, max_len: int = 120) -> str:
     return name + ".txt"
 
 
+def estimate_reading_time_minutes(text: str, words_per_minute: int = 150) -> int:
+    # Rough reading-time estimate. We count "word-like" tokens.
+    words = re.findall(r"\b[\w']+\b", text, flags=re.UNICODE)
+    count = len(words)
+    if count <= 0:
+        return 1
+    return max(1, int(math.ceil(count / float(words_per_minute))))
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Download a Habr article, remove code/formatting, translate it to English via qwen-mt-lite, and save as TXT."
@@ -320,10 +330,17 @@ def main():
     output_dir = Path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
-    filename = safe_filename(translated_title)
+    reading_minutes = estimate_reading_time_minutes(translated_body)
+
+    filename = safe_filename(f"[{reading_minutes} min] {translated_title}")
     output_path = output_dir / filename
 
-    final_text = f"{translated_title}\n\nOriginal article: {url}\n\n{translated_body}\n"
+    final_text = (
+        f"{translated_title}\n\n"
+        f"Reading time: ~{reading_minutes} min\n"
+        f"Original on Habr: {url}\n\n"
+        f"{translated_body}\n"
+    )
     output_path.write_text(final_text, encoding="utf-8")
 
     print(f"Saved: {output_path}")
