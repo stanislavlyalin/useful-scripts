@@ -584,7 +584,7 @@ def main():
         print(f"Found {len(comments)} comments. Summarizing...", file=sys.stderr)
         comments_summary = summarize_comments(client, comments)
         if comments_summary:
-            combined_body = clean_text(f"{original_body}\n\nКомментарии\n\n{comments_summary}")
+            combined_body = clean_text(f"{original_body}\n\nComments\n\n{comments_summary}")
             print("Comments summary added to article body.", file=sys.stderr)
         else:
             print("Comments summary is empty. Article will be translated without comments.", file=sys.stderr)
