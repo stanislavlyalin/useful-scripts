@@ -5,8 +5,9 @@ import sys
 import argparse
 import math
 import json
+from html import escape
 from pathlib import Path
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from bs4 import BeautifulSoup
@@ -61,7 +62,58 @@ def is_nested_readable_block(tag) -> bool:
     return False
 
 
-def extract_habr_article(html: str) -> tuple[str, str]:
+def is_nested_content_block(tag) -> bool:
+    content_tags = {"h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "img"}
+
+    parent = tag.parent
+    while parent is not None:
+        if getattr(parent, "name", None) in content_tags:
+            return True
+        parent = parent.parent
+
+    return False
+
+
+def image_source(img_tag, base_url: str = "https://habr.com") -> str | None:
+    for attr in ("src", "data-src", "data-original", "data-lazy-src"):
+        value = img_tag.get(attr)
+        if value:
+            return urljoin(base_url, value.strip())
+
+    srcset = img_tag.get("srcset") or img_tag.get("data-srcset")
+    if not srcset:
+        return None
+
+    candidates = []
+    for item in srcset.split(","):
+        parts = item.strip().split()
+        if parts:
+            candidates.append(parts[0])
+
+    if not candidates:
+        return None
+
+    return urljoin(base_url, candidates[-1])
+
+
+def image_html(img_tag, base_url: str = "https://habr.com") -> str | None:
+    src = image_source(img_tag, base_url)
+    if not src:
+        return None
+
+    attrs = [f'src="{escape(src, quote=True)}"']
+    alt = clean_text(img_tag.get("alt", ""))
+    if alt:
+        attrs.append(f'alt="{escape(alt, quote=True)}"')
+
+    return f"<img {' '.join(attrs)}>"
+
+
+def is_image_marker(text: str) -> bool:
+    return bool(re.fullmatch(r"<img\b[^>]*>", text.strip(), flags=re.IGNORECASE))
+
+
+def extract_habr_article(html: str, page_url: str = "https://habr.com") -> tuple[str, str]:
     soup = BeautifulSoup(html, "lxml")
 
     # Заголовок
@@ -107,25 +159,39 @@ def extract_habr_article(html: str) -> tuple[str, str]:
     for tag in article.select("code"):
         tag.unwrap()
 
-    # Удаляем картинки, но подписи figure иногда содержат мусор — убираем целиком
-    for tag in article.select("figure"):
-        tag.decompose()
-
     parts = []
     seen = set()
+    seen_images = set()
+
+    def append_image(marker: str) -> None:
+        if marker not in seen_images:
+            seen_images.add(marker)
+            parts.append(marker)
 
     readable_tags = ["h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote"]
+    content_tags = readable_tags + ["img"]
 
-    for tag in article.find_all(readable_tags):
-        # Не берём вложенный p внутри li/blockquote и т.п.,
+    for tag in article.find_all(content_tags):
+        # Не берём вложенный p/img внутри li/blockquote/figure и т.п.,
         # чтобы не получить один и тот же текст дважды.
-        if is_nested_readable_block(tag):
+        if is_nested_content_block(tag):
             continue
+
+        if tag.name == "img":
+            marker = image_html(tag, page_url)
+            if marker:
+                append_image(marker)
+            continue
+
+        images = [image_html(img, page_url) for img in tag.find_all("img")]
+        images = [marker for marker in images if marker]
 
         text = tag.get_text(" ", strip=True)
         text = clean_text(text)
 
         if not text:
+            for marker in images:
+                append_image(marker)
             continue
 
         lowered = text.lower()
@@ -145,20 +211,28 @@ def extract_habr_article(html: str) -> tuple[str, str]:
 
         # Слишком короткие теги/категории в конце статьи
         if len(text) < 25 and not tag.name.startswith("h"):
+            for marker in images:
+                append_image(marker)
             continue
 
         key = normalize_for_dedup(text)
 
         # Точное удаление дублей
         if key in seen:
+            for marker in images:
+                append_image(marker)
             continue
 
         # Удаление случаев, когда один абзац уже был частью более длинного
         if any(key and key in existing for existing in seen):
+            for marker in images:
+                append_image(marker)
             continue
 
         seen.add(key)
         parts.append(text)
+        for marker in images:
+            append_image(marker)
 
     body = "\n\n".join(parts)
     body = clean_text(body)
@@ -366,6 +440,13 @@ def split_text_by_paragraphs(text: str, max_chars: int = 3500) -> list[str]:
     current = ""
 
     for paragraph in paragraphs:
+        if is_image_marker(paragraph):
+            if current.strip():
+                chunks.append(current.strip())
+                current = ""
+            chunks.append(paragraph)
+            continue
+
         if len(paragraph) > max_chars:
             # На случай очень длинного абзаца
             sentences = re.split(r"(?<=[.!?。！？])\s+", paragraph)
@@ -483,9 +564,13 @@ def translate_article(client: OpenAI, text: str) -> str:
     total = len(chunks)
 
     for i, chunk in enumerate(chunks, start=1):
-        print(f"Translating chunk {i}/{total}...", file=sys.stderr)
-        translated = translate_text(client, chunk)
-        translated_chunks.append(translated)
+        if is_image_marker(chunk):
+            print(f"Keeping image {i}/{total}...", file=sys.stderr)
+            translated_chunks.append(chunk)
+        else:
+            print(f"Translating chunk {i}/{total}...", file=sys.stderr)
+            translated = translate_text(client, chunk)
+            translated_chunks.append(translated)
 
     return clean_text("\n\n".join(translated_chunks))
 
@@ -560,7 +645,7 @@ def main():
     html = fetch_html(url)
 
     print("Extracting and cleaning text...", file=sys.stderr)
-    original_title, original_body = extract_habr_article(html)
+    original_title, original_body = extract_habr_article(html, url)
     comments = extract_habr_comments(html)
     if not comments:
         article_id = extract_article_id_from_url(url) or extract_article_id_from_html(html)
